@@ -1,0 +1,187 @@
+"""AURIX - backtest
+
+ตัวอย่าง:
+  python backtest.py --synthetic                                   # ทดสอบว่าโค้ดทำงาน (ข้อมูลสังเคราะห์ ไม่ใช่ผลจริง)
+  python backtest.py --exchange binance --symbol BTC/USDT --days 730
+  python backtest.py --csv XAUUSD_M15.csv --server-offset 0 --spread 0.25 --fee-pct 0 --slip-pct 0.005
+     (CSV: คอลัมน์แรกเป็นเวลา (ms หรือวันที่) ตามด้วย open,high,low,close)
+"""
+import argparse
+
+import numpy as np
+import pandas as pd
+
+from smc import CFG, Engine, flip, prep
+
+
+# ------------------------------------------------------------------ data
+def to_df(rows):
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    df.index = pd.to_datetime(df.pop("ts"), unit="ms")
+    return df
+
+
+def fetch_ohlcv(exchange_id, symbol, timeframe, since_ms):
+    import ccxt
+    ex = getattr(ccxt, exchange_id)({"enableRateLimit": True})
+    rows, since = [], since_ms
+    while True:
+        batch = ex.fetch_ohlcv(symbol, timeframe, since=since, limit=1000)
+        if not batch:
+            break
+        rows += batch
+        if len(batch) < 2:
+            break
+        since = batch[-1][0] + 1
+        if len(batch) < 1000:
+            break
+    return to_df(rows)
+
+
+def resample_h4(m15, server_offset=0):
+    """รวมเป็น H4 ให้ขอบแท่งตรงกับกราฟโบรกเกอร์ (เริ่มที่ 00:00 เวลาเซิร์ฟเวอร์)"""
+    return (m15.resample("4h", offset=pd.Timedelta(hours=(-server_offset) % 4))
+            .agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna())
+
+
+def make_synthetic(days=150, seed=7):
+    rng = np.random.default_rng(seed)
+    n = days * 1440
+    drift = np.repeat(rng.normal(0, 0.00002, n // 2880 + 1), 2880)[:n]
+    price = 30000 * np.exp(np.cumsum(drift + rng.normal(0, 0.0004, n)))
+    p = price.reshape(-1, 15)
+    idx = pd.date_range("2024-01-01", periods=len(p), freq="15min")
+    return pd.DataFrame({"open": p[:, 0], "high": p.max(1), "low": p.min(1), "close": p[:, -1]}, index=idx)
+
+
+def add_data_args(ap):
+    ap.add_argument("--synthetic", action="store_true")
+    ap.add_argument("--csv")
+    ap.add_argument("--exchange", default="binance")
+    ap.add_argument("--symbol", default="BTC/USDT")
+    ap.add_argument("--days", type=int, default=365)
+    ap.add_argument("--server-offset", type=int, default=0,
+                    help="เวลาเซิร์ฟเวอร์โบรกเกอร์ = UTC + ค่านี้ (XM ตอนนี้ +2, IUX/Exness 0) "
+                         "ใช้ตัดวัน PDH/PDL; ถ้าใช้ --csv จาก MT5 จะใช้แปลงเวลาในไฟล์เป็น UTC ด้วย")
+    ap.add_argument("--fee-pct", type=float, default=CFG["fee_pct"], help="ค่าธรรมเนียมต่อด้าน (%%)")
+    ap.add_argument("--slip-pct", type=float, default=CFG["slip_pct"], help="slippage ต่อด้าน (%%)")
+    ap.add_argument("--spread", type=float, default=CFG["spread"], help="สเปรดเป็นหน่วยราคา")
+
+
+def load(a):
+    if a.synthetic:
+        print("** ข้อมูลสังเคราะห์: ใช้ตรวจว่าโค้ดทำงาน ผลที่ได้ไม่ได้บอกอะไรเกี่ยวกับตลาดจริง **")
+        m15 = make_synthetic()
+        return m15, resample_h4(m15)
+    if a.csv:
+        raw = pd.read_csv(a.csv)
+        ts = raw.iloc[:, 0]
+        raw.index = pd.to_datetime(ts, unit="ms") if np.issubdtype(ts.dtype, np.number) else pd.to_datetime(ts)
+        raw.index = raw.index - pd.Timedelta(hours=a.server_offset)      # เวลาเซิร์ฟเวอร์ -> UTC
+        m15 = prep(raw.rename(columns=str.lower))
+        return m15, resample_h4(m15, a.server_offset)
+    since = int((pd.Timestamp.now("UTC") - pd.Timedelta(days=a.days)).timestamp() * 1000)
+    return (fetch_ohlcv(a.exchange, a.symbol, "15m", since),
+            fetch_ohlcv(a.exchange, a.symbol, "4h", since - 30 * 86400 * 1000))
+
+
+def cfg_from(a):
+    return {"server_utc_offset": a.server_offset, "fee_pct": a.fee_pct, "slip_pct": a.slip_pct, "spread": a.spread}
+
+
+# ------------------------------------------------------------------ simulate
+def cost_r(s, cfg):
+    """ต้นทุนรอบเข้า-ออก เป็นหน่วย R"""
+    price_cost = abs(s.entry) * 2 * (cfg["fee_pct"] + cfg["slip_pct"]) / 100 + cfg["spread"]
+    return price_cost / (s.entry - s.sl)
+
+
+def simulate(mk, s, cfg):
+    h, l, c, n = mk.h, mk.l, mk.c, mk.n
+    risk = s.entry - s.sl
+    fill = None
+    for t in range(s.i + 1, min(s.valid_until + 1, n)):
+        if l[t] <= s.entry:
+            fill = t
+            if l[t] <= s.sl:                       # เข้าแล้วโดน SL ในแท่งเดียว (ถือว่าแพ้)
+                return dict(res="loss", R=-1.0, end=t, fill=t)
+            break
+    if fill is None:
+        return dict(res="cancel", R=0.0, end=min(s.valid_until, n - 1), fill=None)
+    last = min(fill + cfg["max_hold_bars"], n - 1)
+    for t in range(fill + 1, last + 1):
+        if l[t] <= s.sl:                           # SL ก่อน TP ถ้าแท่งเดียวชนทั้งคู่ (ระวังไว้ก่อน)
+            return dict(res="loss", R=-1.0, end=t, fill=fill)
+        if h[t] >= s.tp:
+            return dict(res="win", R=s.rr, end=t, fill=fill)
+    if last == n - 1 and fill + cfg["max_hold_bars"] > n - 1:
+        return dict(res="open", R=0.0, end=n - 1, fill=fill)
+    return dict(res="timeout", R=(c[last] - s.entry) / risk, end=last, fill=fill)
+
+
+NEUTRAL = {"PDL": "PD", "ASIA-L": "ASIA", "EQL": "EQ", "SWL": "SW"}   # ไม่แยกฝั่ง BUY/SELL
+
+
+def run(eng, start=100):
+    """คืน (ตารางเทรด, รายละเอียด[(สัญญาณราคาจริง, ผลจำลอง)])"""
+    trades, details, i, n = [], [], start, eng.buy.n
+    while i < n - 1:
+        r = eng.detect_raw(i)
+        if not r:
+            i += 1
+            continue
+        s, mk = r
+        out = simulate(mk, s, eng.cfg)
+        if out["res"] == "open":
+            break
+        out["R_gross"] = out["R"]
+        out["cost_R"] = 0.0 if out["res"] == "cancel" else cost_r(s, eng.cfg)
+        out["R"] = out["R_gross"] - out["cost_R"] if out["res"] != "cancel" else 0.0
+        trades.append(dict(ts=s.ts, dir=s.dir, sweep=NEUTRAL.get(s.sweep_name, s.sweep_name), score=s.score,
+                           fvg=s.checks["FVG∩OB"], rr_plan=round(s.rr, 2), res=out["res"],
+                           R=out["R"], R_gross=out["R_gross"], hour=s.ts.hour))
+        details.append((s if s.dir == "BUY" else flip(s), out))
+        i = out["end"] + 1
+    return pd.DataFrame(trades), details
+
+
+# ------------------------------------------------------------------ report
+def session(h):
+    return "Asia 00-07" if h < 7 else "London 07-13" if h < 13 else "NewYork 13-21" if h < 21 else "Late 21-24"
+
+
+def stats(df):
+    w, lo = df[df.R > 0].R.sum(), -df[df.R < 0].R.sum()
+    eq = df.R.cumsum()
+    return pd.Series(dict(
+        trades=len(df), win_rate=round((df.R > 0).mean() * 100, 1), avg_R=round(df.R.mean(), 2),
+        profit_factor=round(w / lo, 2) if lo else np.inf, total_R=round(df.R.sum(), 1),
+        max_dd_R=round((eq.cummax() - eq).max(), 1)))
+
+
+def report(tr):
+    t = tr[tr.res != "cancel"]
+    print(f"\nสัญญาณทั้งหมด {len(tr)} | ไม่ถูกเติม(ยกเลิก) {len(tr) - len(t)} | เทรดจริงในแบ็คเทสต์ {len(t)}")
+    if t.empty:
+        return
+    print(f"ก่อนหักต้นทุน total_R = {t.R_gross.sum():.1f} | หลังหักค่าธรรมเนียม+slippage+สเปรด total_R = {t.R.sum():.1f}")
+    print("\n[ผลหลังหักต้นทุน]")
+    print(stats(t).to_string())
+    for col in ("dir", "sweep", "score"):
+        print(f"\n--- แยกตาม {col}")
+        print(t.groupby(col).apply(stats, include_groups=False).to_string())
+    print("\n--- แยกตามเซสชัน (UTC)")
+    print(t.groupby(t.hour.map(session)).apply(stats, include_groups=False).to_string())
+    if len(t) < 30:
+        print("\n⚠ ไม้น้อยกว่า 30 สถิติยังไม่น่าเชื่อถือ อย่าสรุปจากตัวเลขนี้")
+    else:
+        print("\nหมายเหตุ: กลุ่มย่อยที่มีไม้ไม่ถึงราว 100 ไม้ อย่าใช้ตัดสินใจ ตัวเลขแกว่งตามโชคได้มาก")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    add_data_args(ap)
+    a = ap.parse_args()
+    m15, h4 = load(a)
+    tr, _ = run(Engine(m15, h4, cfg_from(a)))
+    report(tr)
