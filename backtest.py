@@ -11,7 +11,7 @@ import argparse
 import numpy as np
 import pandas as pd
 
-from smc import CFG, Engine, flip, prep
+from smc import CFG, Engine, cost_r, flip, prep
 
 
 # ------------------------------------------------------------------ data
@@ -76,6 +76,31 @@ def add_data_args(ap):
     ap.add_argument("--fee-pct", type=float, default=CFG["fee_pct"], help="ค่าธรรมเนียมต่อด้าน (%%)")
     ap.add_argument("--slip-pct", type=float, default=CFG["slip_pct"], help="slippage ต่อด้าน (%%)")
     ap.add_argument("--spread", type=float, default=CFG["spread"], help="สเปรดเป็นหน่วยราคา")
+    ap.add_argument("--max-cost-r", type=float, default=None, help="ตัดสัญญาณที่ต้นทุน > ค่านี้ (หน่วย R)")
+
+
+def read_csv_any(path):
+    """อ่าน CSV ได้ 3 แบบ คืน DataFrame index=เวลา (ยังเป็นเวลาเซิร์ฟเวอร์) คอลัมน์ open/high/low/close
+    1) MT5 Export Bars (tab, หัว <DATE> <TIME> <OPEN> ...)  2) MT4 History Center (comma, ไม่มีหัว, วันที่ 2024.01.02,เวลา 01:00)
+    3) แบบเดิม: คอลัมน์แรกเป็นเวลา (ms หรือวันที่) ตามด้วย open,high,low,close"""
+    raw = pd.read_csv(path, sep=None, engine="python")
+    cols = [str(c).strip().strip("<>").lower() for c in raw.columns]
+    if "date" in cols and "time" in cols:                                  # MT5
+        raw.columns = cols
+        ts = pd.to_datetime(raw["date"].astype(str).str.replace(".", "-", regex=False) + " " + raw["time"].astype(str))
+        out = raw[["open", "high", "low", "close"]]
+    elif len(raw.columns) >= 6 and str(raw.columns[0]).count(".") == 2:   # MT4 ไม่มีหัวตาราง (แถวแรกกลายเป็นหัว)
+        raw = pd.read_csv(path, header=None)
+        ts = pd.to_datetime(raw[0].astype(str).str.replace(".", "-", regex=False) + " " + raw[1].astype(str))
+        out = raw[[2, 3, 4, 5]].set_axis(["open", "high", "low", "close"], axis=1)
+    else:                                                                  # แบบเดิม
+        raw.columns = cols
+        t = raw.iloc[:, 0]
+        ts = pd.to_datetime(t, unit="ms") if pd.api.types.is_numeric_dtype(t) else pd.to_datetime(t)
+        out = raw[["open", "high", "low", "close"]]
+    out = out.astype(float)
+    out.index = pd.DatetimeIndex(ts)
+    return out
 
 
 def load(a):
@@ -84,11 +109,9 @@ def load(a):
         m15 = make_synthetic()
         return m15, resample_h4(m15)
     if a.csv:
-        raw = pd.read_csv(a.csv)
-        ts = raw.iloc[:, 0]
-        raw.index = pd.to_datetime(ts, unit="ms") if np.issubdtype(ts.dtype, np.number) else pd.to_datetime(ts)
+        raw = read_csv_any(a.csv)
         raw.index = raw.index - pd.Timedelta(hours=a.server_offset)      # เวลาเซิร์ฟเวอร์ -> UTC
-        m15 = prep(raw.rename(columns=str.lower))
+        m15 = prep(raw)
         return m15, resample_h4(m15, a.server_offset)
     since = int((pd.Timestamp.now("UTC") - pd.Timedelta(days=a.days)).timestamp() * 1000)
     return (fetch_ohlcv(a.exchange, a.symbol, "15m", since),
@@ -96,16 +119,11 @@ def load(a):
 
 
 def cfg_from(a):
-    return {"server_utc_offset": a.server_offset, "fee_pct": a.fee_pct, "slip_pct": a.slip_pct, "spread": a.spread}
+    return {"server_utc_offset": a.server_offset, "fee_pct": a.fee_pct, "slip_pct": a.slip_pct, "spread": a.spread,
+            "max_cost_r": a.max_cost_r}
 
 
 # ------------------------------------------------------------------ simulate
-def cost_r(s, cfg):
-    """ต้นทุนรอบเข้า-ออก เป็นหน่วย R"""
-    price_cost = abs(s.entry) * 2 * (cfg["fee_pct"] + cfg["slip_pct"]) / 100 + cfg["spread"]
-    return price_cost / (s.entry - s.sl)
-
-
 def simulate(mk, s, cfg):
     h, l, c, n = mk.h, mk.l, mk.c, mk.n
     risk = s.entry - s.sl

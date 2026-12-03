@@ -35,6 +35,7 @@ CFG = dict(
     fee_pct=0.05,                     # ค่าธรรมเนียมต่อด้าน (%) ใช้ในแบ็คเทสต์
     slip_pct=0.01,                    # slippage ต่อด้าน (%)
     spread=0.0,                       # สเปรดเป็นหน่วยราคา (เช่น ทอง 0.25) ใช้กับโบรกเกอร์ CFD
+    max_cost_r=None,                  # ตัดสัญญาณที่ต้นทุนรอบเข้า-ออก > ค่านี้ (หน่วย R) None = ไม่กรอง
 )
 
 
@@ -247,6 +248,12 @@ class Market:
 
 
 # ---------------------------------------------------------------- engine
+def cost_r(s, cfg):
+    """ต้นทุนรอบเข้า-ออก เป็นหน่วย R (ใช้ข้อมูลที่รู้ตอนเกิดสัญญาณเท่านั้น: entry, sl)"""
+    price_cost = abs(s.entry) * 2 * (cfg["fee_pct"] + cfg["slip_pct"]) / 100 + cfg["spread"]
+    return price_cost / (s.entry - s.sl)
+
+
 class Engine:
     def __init__(self, m15: pd.DataFrame, h4: pd.DataFrame, cfg: dict | None = None):
         self.cfg = {**CFG, **(cfg or {})}
@@ -258,6 +265,8 @@ class Engine:
         for mk, name in ((self.buy, "BUY"), (self.sell, "SELL")):
             s = mk.detect(i)
             if s:
+                if self.cfg["max_cost_r"] is not None and cost_r(s, self.cfg) > self.cfg["max_cost_r"]:
+                    continue
                 s.dir = name
                 return s, mk
         return None
