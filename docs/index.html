@@ -25,6 +25,12 @@ button.on{background:var(--gold);color:#1a1400;border-color:var(--gold);font-wei
 .pending{color:var(--gold);border-color:var(--gold)}
 .choice{display:flex;gap:6px;margin:8px 0}.choice button{flex:1}
 textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;font-size:13px;min-height:48px}
+input[type=number]{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:5px 8px;font-size:13px;width:110px}
+.fields{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0;font-size:13px;color:var(--mut)}
+.demo{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+.demo h2{margin:0 0 6px;font-size:15px;color:var(--gold)}
+.ck{display:flex;gap:8px;font-size:13px;padding:2px 0}.ck i{font-style:normal;width:18px}
+.ok{color:var(--up)}.no{color:var(--dn)}
 footer{color:var(--mut);font-size:12px;margin:20px 0;text-align:center}
 </style>
 </head>
@@ -36,6 +42,8 @@ footer{color:var(--mut);font-size:12px;margin:20px 0;text-align:center}
   <div class="stats" id="stats"></div>
   <div class="warn">⚠ กฎยังไม่ผ่านแบ็คเทสต์หลังหักต้นทุน ใช้ฝึกบนเดโมเท่านั้น · R ในหน้านี้เป็นของแผน ก่อนหักต้นทุน คำนวณจากแท่งของแหล่งข้อมูล ไม่ใช่ออเดอร์จริงของคุณ</div>
   <div class="bar"><button id="notif">เปิดแจ้งเตือนในเบราว์เซอร์</button><span class="sub" id="nmsg"></span><span class="sub" id="upd"></span></div>
+  <div class="demo" id="demo"></div>
+  <div class="bar"><button id="exp">ส่งออกบันทึก (.json)</button><button id="imp">นำเข้า</button><input type="file" id="impf" accept=".json" hidden><span class="sub" id="bmsg"></span></div>
   <div id="list"></div>
   <footer>เพื่อการศึกษา ไม่ใช่คำแนะนำลงทุน · แจ้งเตือนในเบราว์เซอร์ทำงานเมื่อเปิดหน้านี้ค้างไว้เท่านั้น แจ้งเตือนหลักคือ Telegram</footer>
 </div>
@@ -48,6 +56,60 @@ const save = () => { try { localStorage.setItem("aurix_live_j", JSON.stringify(J
 const $ = id => document.getElementById(id);
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const fR = x => (x > 0 ? "+" : "") + x.toFixed(2);
+
+
+const CONTRACT = {XAUUSD: 100};            // 1 ล็อต = 100 ออนซ์ (ทอง) ใช้แปลงค่าคอมต่อล็อตเป็นราคาต่อออนซ์
+function realR(e, j, comm) {              // R จริงหลังหักต้นทุน: ใช้ราคาเข้า/ออกจริง (ราคาเข้าจริงรวมสเปรดแล้ว) ความเสี่ยง = ระยะ Entry-SL ตามแผน
+  const ex = parseFloat(j.exit); if (!isFinite(ex)) return null;
+  const en = isFinite(parseFloat(j.ent)) ? parseFloat(j.ent) : e.entry;
+  const risk = Math.abs(e.entry - e.sl); if (!(risk > 0)) return null;
+  const sgn = e.dir === "BUY" ? 1 : -1, cs = CONTRACT[e.name];
+  const c = cs && comm ? comm / cs : 0;
+  return (sgn * (ex - en) - c) / risk;
+}
+function evalDemo(rs, months) {           // rs = [R...], months = [{m:"2026-01", R}] เกณฑ์ล็อกใน HYPOTHESES.md ห้ามแก้
+  const n = rs.length, sum = a => a.reduce((x, y) => x + y, 0);
+  const avg = n ? sum(rs) / n : null;
+  const gp = sum(rs.filter(r => r > 0)), gl = -sum(rs.filter(r => r < 0));
+  const pf = gl > 0 ? gp / gl : (gp > 0 ? Infinity : null);
+  const sorted = rs.slice().sort((a, b) => b - a), rest = sorted.slice(3);
+  const avgEx3 = rest.length ? sum(rest) / rest.length : null;
+  const bym = {}; months.forEach(x => bym[x.m] = (bym[x.m] || 0) + x.R);
+  const keys = Object.keys(bym).sort(); let streak = 0, worst = 0, prev = null;
+  keys.forEach(k => {
+    const [y, m] = k.split("-").map(Number), idx = y * 12 + m;
+    if (bym[k] < 0) streak = (prev !== null && idx === prev + 1 && streak > 0) ? streak + 1 : 1; else streak = 0;
+    if (bym[k] < 0) prev = idx; else prev = null;
+    worst = Math.max(worst, streak);
+  });
+  return {n, avg, pf, avgEx3, worst, checks: [
+    ["ไม้ที่ปิดแล้ว ≥ 100", n, n >= 100],
+    ["avg_R หลังหักต้นทุนจริง ≥ +0.15R", avg, avg !== null && avg >= 0.15],
+    ["PF ≥ 1.15", pf, pf !== null && pf >= 1.15],
+    ["ตัดไม้ชนะดีสุด 3 ไม้แล้ว avg_R > 0", avgEx3, avgEx3 !== null && avgEx3 > 0],
+    ["ไม่มีเดือนติดลบติดกันเกิน 3 เดือน", worst, worst <= 3 && n > 0]]};
+}
+function renderDemo() {
+  const box = $("demo"); box.textContent = "";
+  box.appendChild(el("h2", "", "เกณฑ์ผ่านเดโม (ไม้จริงที่คุณบันทึก)"));
+  const cm = el("div", "fields"); cm.appendChild(el("span", "", "ค่าคอม XAUUSD $/ล็อต (ไป-กลับ):"));
+  const ci = el("input"); ci.type = "number"; ci.step = "0.1"; ci.value = (J._cfg || {}).comm ?? ""; ci.placeholder = "0";
+  ci.oninput = () => { J._cfg = J._cfg || {}; J._cfg.comm = parseFloat(ci.value); save(); renderDemo(); };
+  cm.appendChild(ci); box.appendChild(cm);
+  const comm = (J._cfg || {}).comm || 0, rs = [], rsFree = [], months = [];
+  SYMS.forEach(s => (data[s] || []).forEach(e => {
+    const j = J[e.key]; if (!j || (j.choice !== "follow" && j.choice !== "own")) return;
+    const r = realR(e, j, comm); if (r === null) return;
+    rs.push(r); months.push({m: e.ts.slice(0, 7), R: r}); if (!j.moved) rsFree.push(r);
+  }));
+  const d = evalDemo(rs, months);
+  if (!d.n) { box.appendChild(el("div", "sub", "ยังไม่มีไม้ที่บันทึกราคาออกจริง (กด ตามสัญญาณ/เข้าเอง แล้วกรอกราคาออกในการ์ด)")); return; }
+  const f = v => v === null ? "–" : v === Infinity ? "∞" : (Number.isInteger(v) ? String(v) : v.toFixed(2));
+  d.checks.forEach(([t, v, ok]) => { const r = el("div", "ck"); r.appendChild(el("i", ok ? "ok" : "no", ok ? "✓" : "✗")); r.appendChild(el("span", "", `${t} → ${f(v)}`)); box.appendChild(r); });
+  const all = d.checks.every(c => c[2]);
+  box.appendChild(el("div", "sub", all ? "ผ่านครบ แต่ยังเป็นหลักฐานอ่อน เก็บต่อถึง 200 ไม้ก่อนใช้เงินจริง เริ่มขนาดไม้เล็กสุด" : "ยังไม่ลงตัว เก็บไม้ต่อ ห้ามลดเกณฑ์"));
+  if (rsFree.length !== rs.length) box.appendChild(el("div", "sub", `ไม้ที่เลื่อน SL เอง ${rs.length - rsFree.length} ไม้ · avg_R เฉพาะไม้ที่ไม่ได้เลื่อน ${rsFree.length ? fR(rsFree.reduce((a, b) => a + b, 0) / rsFree.length) : "–"}R (${rsFree.length} ไม้)`));
+}
 
 async function load() {
   for (const s of SYMS) {
@@ -81,6 +143,7 @@ function render() {
     ["จบแล้ว (เติมแล้ว)", done.length], ["รวม R (ก่อนหักต้นทุน)", done.length ? fR(tot) : "–"]];
   $("stats").textContent = "";
   items.forEach(([k, v]) => { const d = el("div", "stat"); d.appendChild(el("b", "", v)); d.appendChild(el("span", "", k)); $("stats").appendChild(d); });
+  renderDemo();
   const list = $("list"); list.textContent = "";
   if (!rows.length) list.appendChild(el("div", "sub", "ยังไม่มีสัญญาณ (บอทจะบันทึกเมื่อเจอสัญญาณแรก)"));
   rows.forEach(e => {
@@ -98,6 +161,19 @@ function render() {
       ch.appendChild(bt);
     });
     c.appendChild(ch);
+    if (j.choice === "follow" || j.choice === "own") {
+      const fd = el("div", "fields");
+      [["ent", "ราคาเข้าจริง"], ["exit", "ราคาออกจริง"]].forEach(([k, t]) => {
+        fd.appendChild(el("span", "", t)); const i = el("input"); i.type = "number"; i.step = "any"; i.value = j[k] ?? "";
+        i.onchange = () => { J[e.key][k] = i.value; save(); renderDemo(); }; fd.appendChild(i);
+      });
+      const lb = el("label"), cb = el("input"); cb.type = "checkbox"; cb.checked = !!j.moved;
+      cb.onchange = () => { J[e.key].moved = cb.checked; save(); renderDemo(); };
+      lb.appendChild(cb); lb.appendChild(document.createTextNode(" เลื่อน SL เอง")); fd.appendChild(lb);
+      const r = realR(e, j, (J._cfg || {}).comm || 0);
+      if (r !== null) fd.appendChild(el("b", r >= 0 ? "ok" : "no", fR(r) + "R จริง"));
+      c.appendChild(fd);
+    }
     const ta = el("textarea"); ta.placeholder = "โน้ต: ทำตามแผนไหม เลื่อน SL ตอนไหน สเปรดตอนเข้า";
     ta.value = j.note || ""; ta.oninput = () => { (J[e.key] = J[e.key] || {}).note = ta.value; save(); };
     c.appendChild(ta); list.appendChild(c);
@@ -108,6 +184,15 @@ $("notif").onclick = async () => {
   if (!("Notification" in window)) { $("nmsg").textContent = "เบราว์เซอร์นี้ไม่รองรับ"; return; }
   const p = await Notification.requestPermission();
   $("nmsg").textContent = p === "granted" ? "เปิดแล้ว (ทำงานเมื่อเปิดหน้านี้ค้างไว้)" : "ไม่ได้อนุญาต";
+};
+$("exp").onclick = () => {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(J, null, 1)], {type: "application/json"}));
+  a.download = "aurix_journal.json"; a.click(); $("bmsg").textContent = "ส่งออกแล้ว";
+};
+$("imp").onclick = () => $("impf").click();
+$("impf").onchange = async ev => {
+  try { const o = JSON.parse(await ev.target.files[0].text()); if (typeof o !== "object" || !o) throw 0; J = Object.assign({}, J, o); save(); render(); $("bmsg").textContent = "นำเข้าแล้ว"; }
+  catch (x) { $("bmsg").textContent = "ไฟล์ไม่ถูกต้อง"; }
 };
 load(); setInterval(load, 60000);
 </script>
