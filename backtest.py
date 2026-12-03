@@ -22,20 +22,30 @@ def to_df(rows):
 
 
 def fetch_ohlcv(exchange_id, symbol, timeframe, since_ms):
+    """ดึงแท่งเทียนต่อเนื่องจนถึงปัจจุบัน (แต่ละเอ็กซ์เชนให้ต่อครั้งไม่เท่ากัน จึงไม่เดาจากขนาด batch)"""
     import ccxt
     ex = getattr(ccxt, exchange_id)({"enableRateLimit": True})
+    tf_ms = int(ex.parse_timeframe(timeframe) * 1000)
+    now_ms = int(ex.milliseconds())
     rows, since = [], since_ms
-    while True:
-        batch = ex.fetch_ohlcv(symbol, timeframe, since=since, limit=1000)
+    while since < now_ms:
+        batch = ex.fetch_ohlcv(symbol, timeframe, since=since)
         if not batch:
             break
         rows += batch
-        if len(batch) < 2:
+        nxt = batch[-1][0] + tf_ms
+        if nxt <= since:
             break
-        since = batch[-1][0] + 1
-        if len(batch) < 1000:
-            break
-    return to_df(rows)
+        since = nxt
+    df = to_df(rows)
+    df = df[~df.index.duplicated()].sort_index()
+    expect = max((now_ms - since_ms) // tf_ms, 1)
+    cov = len(df) / expect
+    print(f"[data] {exchange_id} {symbol} {timeframe}: {len(df)} แท่ง ({cov:.0%} ของที่ควรมี)"
+          + (f" {df.index[0]} → {df.index[-1]}" if len(df) else ""))
+    if cov < 0.9:
+        print("⚠ ข้อมูลไม่ครบ ผลที่ได้ใช้ไม่ได้ ลองเปลี่ยนเอ็กซ์เชนหรือใช้ --csv")
+    return df
 
 
 def resample_h4(m15, server_offset=0):
