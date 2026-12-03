@@ -1,0 +1,32 @@
+name: aurix-live
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: aurix-live
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: restore state
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: aurix-state-${{ github.run_id }}
+          restore-keys: aurix-state-
+      - name: run
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SYMBOL: BTC/USDT
+          DISPLAY_NAME: BTCUSDT
+          EXCHANGE: ${{ vars.EXCHANGE || 'binance' }}
+        run: python run_live.py
