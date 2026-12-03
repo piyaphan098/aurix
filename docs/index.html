@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AURIX สด</title>
+<style>
+:root{--bg:#0b0b0d;--panel:#141417;--line:#26262b;--fg:#d9d9d9;--mut:#8b8b93;--gold:#f2b705;--up:#2fb98d;--dn:#e5575a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,"Noto Sans Thai",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:16px}
+h1{margin:0;font-size:20px;color:var(--gold)}.sub{color:var(--mut);font-size:13px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;align-items:center}
+button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font-size:13px;cursor:pointer}
+button.on{background:var(--gold);color:#1a1400;border-color:var(--gold);font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:12px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.stat b{display:block;font-size:20px}.stat span{color:var(--mut);font-size:12px}
+.warn{background:#2a2108;border:1px solid #5a4510;color:#f0cf6a;border-radius:10px;padding:8px 12px;margin-bottom:12px;font-size:13px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+.badges{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.badge{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:1px 9px;color:var(--mut)}
+.buy{color:var(--up);border-color:var(--up)}.sell{color:var(--dn);border-color:var(--dn)}
+.win{background:var(--up);color:#06150f;border-color:var(--up)}.loss{background:var(--dn);color:#1a0708;border-color:var(--dn)}
+.pending{color:var(--gold);border-color:var(--gold)}
+.choice{display:flex;gap:6px;margin:8px 0}.choice button{flex:1}
+textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;font-size:13px;min-height:48px}
+footer{color:var(--mut);font-size:12px;margin:20px 0;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>AURIX · สัญญาณสด</h1>
+  <div class="sub">อัปเดตทุก ~15 นาทีเมื่อบอทรัน · เวลาแสดงตามเครื่องคุณ</div>
+  <div class="bar" id="tabs"></div>
+  <div class="stats" id="stats"></div>
+  <div class="warn">⚠ กฎยังไม่ผ่านแบ็คเทสต์หลังหักต้นทุน ใช้ฝึกบนเดโมเท่านั้น · R ในหน้านี้เป็นของแผน ก่อนหักต้นทุน คำนวณจากแท่งของแหล่งข้อมูล ไม่ใช่ออเดอร์จริงของคุณ</div>
+  <div class="bar"><button id="notif">เปิดแจ้งเตือนในเบราว์เซอร์</button><span class="sub" id="nmsg"></span><span class="sub" id="upd"></span></div>
+  <div id="list"></div>
+  <footer>เพื่อการศึกษา ไม่ใช่คำแนะนำลงทุน · แจ้งเตือนในเบราว์เซอร์ทำงานเมื่อเปิดหน้านี้ค้างไว้เท่านั้น แจ้งเตือนหลักคือ Telegram</footer>
+</div>
+<script>
+const SYMS = ["XAUUSD", "BTCUSDT"], CH = {follow: "ตามสัญญาณ", own: "เข้าเอง", skip: "ข้าม"};
+const TH = {pending: "รอผล", win: "ชนะ", loss: "แพ้", cancel: "ไม่ถูกเติม", timeout: "หมดเวลา"};
+let cur = SYMS[0], data = {}, J = {}, seen = null;
+try { J = JSON.parse(localStorage.getItem("aurix_live_j") || "{}"); } catch (e) {}
+const save = () => { try { localStorage.setItem("aurix_live_j", JSON.stringify(J)); } catch (e) {} };
+const $ = id => document.getElementById(id);
+const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+const fR = x => (x > 0 ? "+" : "") + x.toFixed(2);
+
+async function load() {
+  for (const s of SYMS) {
+    try {
+      const r = await fetch(`data/${s}.json?t=${Date.now()}`, {cache: "no-store"});
+      data[s] = r.ok ? await r.json() : [];
+    } catch (e) { data[s] = data[s] || []; }
+  }
+  notifyNew();
+  render();
+  $("upd").textContent = "โหลดล่าสุด " + new Date().toLocaleTimeString("th-TH");
+}
+
+function notifyNew() {                       // แจ้งเตือนเมื่อมีสัญญาณใหม่ที่ไม่เคยเห็นในหน้านี้ (เฉพาะตอนเปิดหน้าไว้)
+  const all = SYMS.flatMap(s => data[s] || []);
+  const keys = new Set(all.map(e => e.key));
+  if (seen && "Notification" in window && Notification.permission === "granted") {
+    all.filter(e => !seen.has(e.key) && e.status === "pending").forEach(e =>
+      new Notification(`AURIX ${e.name} ${e.dir} ${e.score}/5`, {body: `Entry ${e.entry} SL ${e.sl} TP ${e.tp}`}));
+  }
+  seen = keys;
+}
+
+function render() {
+  const tabs = $("tabs"); tabs.textContent = "";
+  SYMS.forEach(s => { const b = el("button", s === cur ? "on" : "", `${s} (${(data[s] || []).length})`); b.onclick = () => { cur = s; render(); }; tabs.appendChild(b); });
+  const rows = (data[cur] || []).slice().reverse();
+  const done = rows.filter(e => e.status !== "pending" && e.status !== "cancel");
+  const tot = done.reduce((a, e) => a + (e.R_gross || 0), 0);
+  const items = [["สัญญาณ", rows.length], ["รอผล", rows.filter(e => e.status === "pending").length],
+    ["จบแล้ว (เติมแล้ว)", done.length], ["รวม R (ก่อนหักต้นทุน)", done.length ? fR(tot) : "–"]];
+  $("stats").textContent = "";
+  items.forEach(([k, v]) => { const d = el("div", "stat"); d.appendChild(el("b", "", v)); d.appendChild(el("span", "", k)); $("stats").appendChild(d); });
+  const list = $("list"); list.textContent = "";
+  if (!rows.length) list.appendChild(el("div", "sub", "ยังไม่มีสัญญาณ (บอทจะบันทึกเมื่อเจอสัญญาณแรก)"));
+  rows.forEach(e => {
+    const c = el("div", "card"), b = el("div", "badges");
+    b.appendChild(el("span", "badge " + e.dir.toLowerCase(), e.dir));
+    b.appendChild(el("span", "badge " + e.status, TH[e.status] || e.status));
+    if (e.R_gross != null && e.status !== "cancel") b.appendChild(el("span", "badge", fR(e.R_gross) + "R"));
+    [e.sweep, `score ${e.score}/5`, `RR 1:${e.rr}`].forEach(t => b.appendChild(el("span", "badge", t)));
+    c.appendChild(b);
+    c.appendChild(el("div", "sub", `${new Date(e.ts + "Z").toLocaleString("th-TH", {dateStyle: "medium", timeStyle: "short"})} · Entry ${e.entry} · SL ${e.sl} · TP ${e.tp}`));
+    const ch = el("div", "choice"), j = J[e.key] || {};
+    Object.entries(CH).forEach(([k, t]) => {
+      const bt = el("button", j.choice === k ? "on" : "", t);
+      bt.onclick = () => { const x = J[e.key] = J[e.key] || {}; x.choice = x.choice === k ? null : k; save(); render(); };
+      ch.appendChild(bt);
+    });
+    c.appendChild(ch);
+    const ta = el("textarea"); ta.placeholder = "โน้ต: ทำตามแผนไหม เลื่อน SL ตอนไหน สเปรดตอนเข้า";
+    ta.value = j.note || ""; ta.oninput = () => { (J[e.key] = J[e.key] || {}).note = ta.value; save(); };
+    c.appendChild(ta); list.appendChild(c);
+  });
+}
+
+$("notif").onclick = async () => {
+  if (!("Notification" in window)) { $("nmsg").textContent = "เบราว์เซอร์นี้ไม่รองรับ"; return; }
+  const p = await Notification.requestPermission();
+  $("nmsg").textContent = p === "granted" ? "เปิดแล้ว (ทำงานเมื่อเปิดหน้านี้ค้างไว้)" : "ไม่ได้อนุญาต";
+};
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>
